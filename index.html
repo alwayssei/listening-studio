@@ -501,7 +501,7 @@ self.onmessage=async e=>{try{
  const d=e.data;
  if(!asr){try{asr=await load(d.device,d.cfg)}catch(err){if(d.device!=='webgpu')throw err;self.postMessage({type:'status',msg:'WebGPU 실패, CPU 모드로 다시 시도'});asr=await load('wasm',d.cfg)}}
  self.postMessage({type:'status',msg:'recog'});
- const opt={return_timestamps:'word',chunk_length_s:30,stride_length_s:5,task:'transcribe'};if(d.language)opt.language=d.language;if(d.plain)delete opt.return_timestamps;
+ const opt={return_timestamps:'word',chunk_length_s:30,stride_length_s:5,task:'transcribe'};if(d.language)opt.language=d.language;if(d.plain)delete opt.return_timestamps;if(d.single){delete opt.chunk_length_s;delete opt.stride_length_s}
  const out=await asr(d.audio,opt);
  self.postMessage({type:'done',chunks:out.chunks||[],text:out.text||''});
 }catch(err){self.postMessage({type:'error',msg:String(err&&err.message||err)})}};`;
@@ -535,26 +535,47 @@ function asrRun(pcm,language,onStatus,plain){
   const job=asrQueue.then(()=>asrRunNow(pcm,language,onStatus,plain));
   asrQueue=job.catch(()=>{});return job;
 }
+/* Cut long audio into pieces of 18–29 s at the quietest moment, so no word is split
+   and each piece is recognized on its own (Whisper's word times are reliable within one 30 s window). */
+function splitWindows(pcm){
+  const SR=16000,F=320,MAX=29*SR,MIN=18*SR,out=[];let pos=0;
+  while(pcm.length-pos>MAX){
+    let best=pos+MAX,bestE=Infinity;
+    for(let s=pos+MIN;s+F<=pos+MAX;s+=F){let e=0;for(let q=s;q<s+F;q++)e+=pcm[q]*pcm[q];if(e<bestE){bestE=e;best=s+(F>>1)}}
+    out.push([pos,best]);pos=best;
+  }
+  out.push([pos,pcm.length]);return out;
+}
 async function asrRunNow(pcm,language,onStatus,plain){
   const cfg=await detectEngine();
   let device='wasm';try{if(navigator.gpu&&await navigator.gpu.requestAdapter())device='webgpu'}catch(e){}
   if(cfg.local&&device==='webgpu'&&!(await exists(cfg.models+MODEL+'/onnx/decoder_model_merged_q4.onnx')))device='wasm';
-  const t0=Date.now(),files={};let timer;
-  try{
-    if(!worker)worker=new Worker(URL.createObjectURL(new Blob([WORKER],{type:'text/javascript'})));
-  }catch(e){throw new Error('음성 인식 엔진을 시작하지 못했습니다 ('+e.message+')')}
-  return await new Promise((ok,no)=>{
+  const t0=Date.now(),files={},SR=16000,wins=plain?[[0,pcm.length]]:splitWindows(pcm);let timer=null,k=0;
+  try{if(!worker)worker=new Worker(URL.createObjectURL(new Blob([WORKER],{type:'text/javascript'})))}
+  catch(e){throw new Error('음성 인식 엔진을 시작하지 못했습니다 ('+e.message+')')}
+  const tk=()=>onStatus(`음성 인식 중 (${device==='webgpu'?'GPU':'CPU'})… ${wins.length>1?`${Math.min(k+1,wins.length)}/${wins.length} 구간 · `:''}${Math.round((Date.now()-t0)/1000)}초 · 음원 ${fmt(pcm.length/SR)}`);
+  const runOne=(seg,transfer)=>new Promise((ok,no)=>{
     worker.onmessage=e=>{const d=e.data;
       if(d.type==='progress'&&d.p.file&&d.p.total){files[d.p.file]=[d.p.loaded,d.p.total];
         const L=Object.values(files).reduce((a,b)=>a+b[0],0),T=Object.values(files).reduce((a,b)=>a+b[1],0);
         onStatus(L>=T&&T>5e7?'모델 준비 완료 · 인식 엔진 시작 중…':`${cfg.local?'내장 모델 불러오는 중':'모델 내려받는 중'}… ${(L/1048576).toFixed(0)} / ${(T/1048576).toFixed(0)} MB`)}
-      else if(d.type==='status'&&d.msg==='recog'){const tk=()=>onStatus(`음성 인식 중 (${device==='webgpu'?'GPU':'CPU'})… ${Math.round((Date.now()-t0)/1000)}초 · 음원 ${fmt(pcm.length/16000)}`);tk();timer=setInterval(tk,1000)}
+      else if(d.type==='status'&&d.msg==='recog'){if(!timer){tk();timer=setInterval(tk,1000)}}
       else if(d.type==='status')onStatus(d.msg);
-      else if(d.type==='done'){clearInterval(timer);ok(plain?d.text:d.chunks)}
-      else if(d.type==='error'){clearInterval(timer);no(new Error(d.msg))}};
-    worker.onerror=e=>{e.preventDefault&&e.preventDefault();clearInterval(timer);try{worker.terminate()}catch(_){}worker=null;no(new Error('음성 인식 엔진 오류 '+(e.message||'')))};
-    worker.postMessage({audio:pcm,device,cfg,language,plain:!!plain},[pcm.buffer]);
+      else if(d.type==='done')ok(d);
+      else if(d.type==='error')no(new Error(d.msg))};
+    worker.onerror=e=>{e.preventDefault&&e.preventDefault();try{worker.terminate()}catch(_){}worker=null;no(new Error('음성 인식 엔진 오류 '+(e.message||'')))};
+    worker.postMessage({audio:seg,device,cfg,language,plain:!!plain,single:true},transfer?[seg.buffer]:[]);
   });
+  try{
+    if(plain)return(await runOne(pcm,true)).text;
+    const out=[];
+    for(k=0;k<wins.length;k++){
+      const[a,b]=wins[k],off=a/SR,d=await runOne(pcm.slice(a,b),true);
+      for(const c of d.chunks||[]){const ts=c.timestamp||[];if(ts[0]==null)continue;
+        out.push({text:c.text,timestamp:[ts[0]+off,ts[1]!=null?ts[1]+off:null]})}
+    }
+    return out;
+  }finally{clearInterval(timer)}
 }
 function asrHint(m){
   if(/가져오지/.test(m))return'\n→ 음원을 다시 받지 못했어요. "내 파일"로 mp3를 추가해서 다시 시도해 주세요.';
@@ -825,6 +846,24 @@ function regroup(){
   });
   computeTimes();
 }
+/* Pick timing points that agree with each other: the longest chain whose times rise with word order
+   (so one wrong timestamp can't push out all the good ones after it), then drop isolated points
+   that would mean an impossible speaking speed on both sides. */
+function robustKnots(known,cw){
+  const n=known.length;if(!n)return[];
+  const tails=[],tailIdx=[],prev=new Int32Array(n).fill(-1);
+  for(let i=0;i<n;i++){const t=known[i][1];let lo=0,hi=tails.length;
+    while(lo<hi){const m=(lo+hi)>>1;if(tails[m]<t)lo=m+1;else hi=m}
+    if(lo>0)prev[i]=tailIdx[lo-1];tails[lo]=t;tailIdx[lo]=i}
+  let K=[];for(let i=tailIdx[tails.length-1];i>=0;i=prev[i])K.push(known[i]);K.reverse();
+  for(let pass=0;pass<2&&K.length>4;pass++){
+    const sp=[];for(let k=1;k<K.length;k++){const dw=cw[K[k][0]]-cw[K[k-1][0]];sp.push(dw>0?(K[k][1]-K[k-1][1])/dw:0)}
+    const pos=sp.filter(x=>x>0).sort((a,b)=>a-b),med=pos[Math.floor(pos.length/2)]||0;if(!med)break;
+    const keep=K.filter((p,k)=>{if(k===0||k===K.length-1)return true;const a=sp[k-1]/med,b=sp[k]/med;return!((a>6&&b<1/6)||(a<1/6&&b>6))});
+    if(keep.length===K.length)break;K=keep;
+  }
+  return K;
+}
 function computeTimes(){
   const N=W.length;T=new Array(N);if(!N){gTime=[];return}
   const d=au.duration,cw=[0];for(let i=0;i<N;i++)cw.push(cw[i]+W[i].w);
@@ -833,7 +872,7 @@ function computeTimes(){
   if(cur&&cur.aiT)cur.aiT.forEach((t,i)=>{if(t!=null&&anchors[i]==null)known.push([i,t])});
   for(const k in anchors)known.push([+k,anchors[k]]);
   known.sort((a,b)=>a[0]-b[0]);
-  const K=[];for(const k of known)if(!K.length||k[1]>K[K.length-1][1])K.push(k);
+  const K=robustKnots(known,cw);
   if(!K.length){for(let i=0;i<N;i++)T[i]=D*cw[i]/cw[N]}
   else{
     let rate=D/cw[N];
