@@ -188,6 +188,11 @@ details.card summary{cursor:pointer;font-weight:700}
 .sheet .grp{padding:10px 0;border-top:1px solid var(--line)}
 .sheet .grp:first-of-type{border-top:0}
 .sheet input[type=range]{width:100%;accent-color:var(--acc2)}
+.edsheet{z-index:27;max-width:900px;height:min(88vh,900px);height:min(88dvh,900px);display:flex;flex-direction:column;gap:8px}
+.edtools{gap:6px}
+#edText{flex:1;min-height:180px;resize:none;font:400 17px/1.6 var(--serif);padding:12px}
+.popfix{display:flex;gap:6px;margin-top:8px}
+.popfix input{flex:1}
 .toast{position:fixed;left:50%;bottom:130px;transform:translateX(-50%);background:#2b3141;border:1px solid #3a4152;padding:8px 14px;border-radius:20px;font-size:13px;z-index:40;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.on{opacity:1}
 .shbox{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px 14px;margin:10px 0;display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center}
@@ -324,6 +329,7 @@ details.card summary{cursor:pointer;font-weight:700}
         </div>
         <div class="row">
           <span class="badge" id="srcBadge">타이밍: 추정</span>
+          <button class="btn sm" id="editBtn">수정</button>
           <button class="btn sm" id="showAllBtn">전체</button>
           <button class="btn sm on" id="followBtn">자동 스크롤</button>
         </div>
@@ -372,6 +378,23 @@ details.card summary{cursor:pointer;font-weight:700}
   </div>
 </div>
 <div class="pop" id="pop" hidden></div>
+<div class="scrim" id="edScrim" hidden></div>
+<div class="sheet edsheet" id="edSheet" hidden role="dialog" aria-modal="true" aria-labelledby="edTitle">
+  <div class="row" style="justify-content:space-between"><h3 id="edTitle" style="margin:0">스크립트 수정</h3><span class="muted" id="edInfo"></span></div>
+  <div class="row edtools">
+    <button class="btn sm" id="edBack" aria-label="3초 뒤로">-3s</button>
+    <button class="btn sm pri" id="edPlay">▶ 재생</button>
+    <button class="btn sm" id="edFind">지금 재생 위치 찾기</button>
+    <button class="btn sm ghost" id="edRevert" hidden>처음 받아쓰기로 되돌리기</button>
+  </div>
+  <textarea id="edText" spellcheck="true" autocapitalize="sentences" aria-label="스크립트 내용"></textarea>
+  <p class="muted" style="margin:6px 0 0;font-size:12.5px">문단은 빈 줄로 나눠요. 줄 앞에 <b>NAME:</b>처럼 쓰면 화자 이름으로 표시돼요. 고치지 않은 단어는 지금의 싱크 시간이 그대로 유지돼요.</p>
+  <div class="row" style="justify-content:flex-end;margin-top:10px">
+    <span class="muted" id="edMsg" style="margin-right:auto"></span>
+    <button class="btn" id="edCancel">취소</button>
+    <button class="btn pri" id="edSave">저장</button>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 <audio id="au" preload="metadata"></audio>
 
@@ -643,7 +666,7 @@ function renderLib(){
   const SRC={url:['웹','b'],file:['파일',''],rec:['녹음','y']};
   $('libList').innerHTML=items.length?items.map(it=>{
     const j=jobs[it.id],busy=j&&!/^[✓✗]/.test(j.msg);
-    const tr=it.paras?(it.trSource==='ai'?'<span class="badge b">스크립트: AI 받아쓰기</span>':'<span class="badge g">스크립트: 원문</span>'):'<span class="badge r">스크립트 없음</span>';
+    const tr=it.paras?(it.trSource==='ai'?`<span class="badge b">스크립트: AI 받아쓰기${it.trEdited?' · 수정됨':''}</span>`:it.trSource==='manual'?'<span class="badge g">스크립트: 직접 입력</span>':`<span class="badge g">스크립트: 원문${it.trEdited?' · 수정됨':''}</span>`):'<span class="badge r">스크립트 없음</span>';
     const sync=it.paras?(it.aiT?'<span class="badge g">싱크: 정밀</span>':'<span class="badge">싱크: 추정</span>'):'';
     return`<div class="item" data-id="${esc(it.id)}">
       <div><div class="nm">${esc(it.title||'제목 없음')}</div>
@@ -651,6 +674,7 @@ function renderLib(){
       <div class="acts">
         <button class="btn sm pri" data-a="open">열기</button>
         ${!it.paras?`<button class="btn sm blue" data-a="asr" ${busy?'disabled':''}>AI 받아쓰기</button>`:''}
+        <button class="btn sm" data-a="edit" ${busy?'disabled':''}>${it.paras?'스크립트 수정':'직접 입력'}</button>
         ${it.paras?`<button class="btn sm" data-a="txt">스크립트 저장</button>`:''}
         ${it.audioBlob?`<button class="btn sm" data-a="aud">음원 저장</button>`:''}
         <button class="btn sm ghost" data-a="del" aria-label="삭제">삭제</button>
@@ -666,6 +690,7 @@ $('libList').onclick=async e=>{
   else if(a==='asr')transcribeItem(id);
   else if(a==='txt')download(new Blob([it.paras.join('\n\n')+'\n'],{type:'text/plain'}),(it.title||'script').replace(/[\\/:*?"<>|]/g,'_')+'.txt');
   else if(a==='aud')download(it.audioBlob,it.audioName||'audio.webm');
+  else if(a==='edit'){await openItem(id);openEditor()}
   else if(a==='del'){if(b.dataset.c){await DB.del('items',id);await loadLib()}else{b.dataset.c=1;b.textContent='한 번 더 누르면 삭제';setTimeout(()=>{if(b.isConnected){delete b.dataset.c;b.textContent='삭제'}},3000)}}
 };
 async function addItem(o){
@@ -839,8 +864,9 @@ function renderTranscript(){
   if(study&&settings.level!=='adv'){study.pron.forEach(p=>{for(let i=p.i0;i<p.i1;i++)markP.add(i)});study.vocab.forEach(v=>v.idx.forEach(i=>markV.add(i)))}
   const el=$('linesIn');
   if(!W.length){
-    el.innerHTML=`<div class="empty">이 자료에는 스크립트가 없어요.<br><br>${cur&&cur.audioBlob||cur&&cur.audioUrl?'<button class="btn blue" id="mkScript">AI 받아쓰기로 스크립트 만들기</button><div class="muted" id="mkStatus" style="margin-top:8px"></div>':''}</div>`;
+    el.innerHTML=`<div class="empty">이 자료에는 스크립트가 없어요.<br><br>${cur&&cur.audioBlob||cur&&cur.audioUrl?'<button class="btn blue" id="mkScript">AI 받아쓰기로 스크립트 만들기</button> <button class="btn" id="mkManual">직접 입력</button><div class="muted" id="mkStatus" style="margin-top:8px"></div>':''}</div>`;
     const b=$('mkScript');if(b)b.onclick=()=>{b.disabled=true;transcribeItem(cur.id)};
+    const mm=$('mkManual');if(mm)mm.onclick=()=>openEditor();
   }else{
     el.innerHTML=paras.map((p,pi)=>{
       const end=pi+1<paras.length?paras[pi+1].first:W.length;let s='';
@@ -911,8 +937,100 @@ document.addEventListener('keydown',e=>{
   if(e.code==='Space'){e.preventDefault();$('play').click()}
   else if(e.code==='ArrowLeft')$('back5').click();
   else if(e.code==='ArrowRight')$('fwd5').click();
-  else if(e.code==='Escape'){closePop();closeSheet()}
+  else if(e.code==='Escape'){closePop();closeSheet();closeEditor()}
 });
+
+/* ---------- script editor ---------- */
+const parasToText=ps=>(ps||[]).join('\n\n');
+const textToEditParas=t=>(t||'').replace(/\r/g,'').split(/\n\s*\n|\n/).map(x=>x.replace(/[ \t]+/g,' ').trim()).filter(Boolean);
+function retime(oldParas,oldTimes,newParas){
+  if(!oldTimes)return null;
+  const old=tokenize(oldParas).W,A=[];
+  old.forEach((x,i)=>{if(x.n&&oldTimes[i]!=null)A.push({n:x.n,t:oldTimes[i]})});
+  if(!A.length)return null;
+  return align(tokenize(newParas).W,A).res;
+}
+async function saveScript(newParas,msg){
+  const it=await DB.get('items',cur.id);if(!it)return false;
+  if(!newParas.length){if(!it.paras){toast('내용이 비어 있어요');return false}}
+  const oldParas=it.paras||[];
+  // keep word timings: use AI timings if present, otherwise the current (estimated/anchored) times
+  const oldTimes=Array.isArray(it.aiT)&&it.aiT.length===W.length?it.aiT:(Object.keys(anchors).length&&T.length===W.length?T.map((t,i)=>anchors[i]!=null?anchors[i]:null):null);
+  if(it.paras&&!it.parasOrig){it.parasOrig=it.paras;it.aiTOrig=it.aiT||null}
+  it.aiT=newParas.length?retime(oldParas,oldTimes,newParas):null;
+  it.paras=newParas.length?newParas:null;
+  if(!it.trSource)it.trSource='manual';else it.trEdited=true;
+  await DB.put('items',it);
+  const pos=au.currentTime;
+  await openItem(cur.id,true);
+  if(isFinite(pos))try{au.currentTime=pos}catch(e){}
+  await loadLib();toast(msg||'스크립트를 저장했어요');
+  return true;
+}
+let edDirty=false;
+function openEditor(){
+  if(!cur)return;
+  $('edTitle').textContent=cur.paras?'스크립트 수정':'스크립트 직접 입력';
+  $('edText').value=parasToText(cur.paras);edDirty=false;
+  $('edRevert').hidden=!cur.parasOrig;
+  $('edInfo').textContent=cur.paras?(cur.aiT?'싱크: 정밀 (수정해도 유지)':'싱크: 추정'):'';
+  say('edMsg','');
+  $('edSheet').hidden=false;$('edScrim').hidden=false;closePop();closeSheet();
+  setTimeout(()=>{if(cur.paras)findInEditor();else $('edText').focus()},50);
+}
+function closeEditor(force){
+  if($('edSheet').hidden)return;
+  if(edDirty&&!force){if($('edCancel').dataset.c){delete $('edCancel').dataset.c}else{$('edCancel').dataset.c=1;$('edCancel').textContent='저장 안 하고 닫기';say('edMsg','고친 내용이 저장되지 않았어요.','err');return}}
+  $('edCancel').textContent='취소';delete $('edCancel').dataset.c;
+  $('edSheet').hidden=true;$('edScrim').hidden=true;
+}
+function findInEditor(){
+  if(!W.length)return;
+  const t=au.currentTime-offset;let wi=0;for(let i=0;i<W.length;i++){if(T[i]<=t)wi=i;else break}
+  const ta=$('edText'),text=ta.value,blocks=text.split(/\n\s*\n|\n/);
+  const pi=W[wi].p,k=wi-paras[pi].first;
+  // locate paragraph pi in the textarea, then its k-th word after any speaker label
+  let off=0,b=0,cnt=0;const re=/\S[^\n]*/g;let m;
+  while((m=re.exec(text))){if(cnt===pi){off=m.index;b=m[0];break}cnt++}
+  if(typeof b==='string'){const sp=b.match(/^([A-Z][A-Z .,'\-]*(?:,\s*[A-Z][A-Z .'\-]*)*)\s*:\s*/);let pos=sp&&sp[1].length<70?sp[0].length:0;
+    const words=[...b.slice(pos).matchAll(/\S+/g)];const hit=words[Math.min(k,words.length-1)];
+    const s0=off+pos+(hit?hit.index:0),s1=s0+(hit?hit[0].length:0);
+    ta.focus();ta.setSelectionRange(s0,s1);
+    const lh=parseFloat(getComputedStyle(ta).lineHeight)||26,before=text.slice(0,s0).split('\n').length;
+    const approx=ta.scrollHeight*(s0/Math.max(1,text.length));ta.scrollTop=Math.max(0,approx-ta.clientHeight/3);
+  }
+}
+$('edText').oninput=()=>{edDirty=true;say('edMsg','');$('edCancel').textContent='취소';delete $('edCancel').dataset.c};
+$('edPlay').onclick=()=>{stopAt=null;au.paused?au.play().catch(e=>toast('재생 실패: '+e.message)):au.pause()};
+au.addEventListener('play',()=>{$('edPlay').textContent='❚❚ 멈춤'});au.addEventListener('pause',()=>{$('edPlay').textContent='▶ 재생'});
+$('edBack').onclick=()=>{stopAt=null;au.currentTime=Math.max(0,au.currentTime-3)};
+$('edFind').onclick=findInEditor;
+$('edRevert').onclick=()=>{if(!cur||!cur.parasOrig)return;$('edText').value=parasToText(cur.parasOrig);edDirty=true;say('edMsg','처음 받아쓰기 내용을 불러왔어요. 저장하면 되돌려져요.')};
+$('edCancel').onclick=()=>closeEditor();
+$('edScrim').onclick=()=>closeEditor();
+$('edSave').onclick=async()=>{
+  const np=textToEditParas($('edText').value);
+  if(!np.length&&!cur.paras)return say('edMsg','내용을 입력해 주세요.','err');
+  const reverting=cur.parasOrig&&np.join('\n')===cur.parasOrig.join('\n');
+  $('edSave').disabled=true;
+  const ok=await saveScript(np,reverting?'처음 받아쓰기로 되돌렸어요':'스크립트를 저장했어요');
+  $('edSave').disabled=false;
+  if(ok){if(reverting){const it=await DB.get('items',cur.id);if(it&&it.aiTOrig&&it.aiTOrig.length===W.length){it.aiT=it.aiTOrig;it.trEdited=false;await DB.put('items',it);await openItem(cur.id,true);loadLib()}}
+    edDirty=false;closeEditor(true)}
+};
+$('editBtn').onclick=()=>openEditor();
+document.addEventListener('keydown',e=>{if(!$('edSheet').hidden&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();$('edSave').click()}});
+async function fixWord(i,val){
+  if(!cur||!cur.paras)return;
+  const pi=W[i].p,k=i-paras[pi].first,raw=cur.paras[pi];
+  const sp=raw.match(/^([A-Z][A-Z .,'\-]*(?:,\s*[A-Z][A-Z .'\-]*)*)\s*:\s*(.*)$/);
+  const isSp=sp&&sp[1].length<70,head=isSp?sp[1]+': ':'',body=isSp?sp[2]:raw;
+  const toks=paras[pi].note?[body]:body.split(/\s+/).filter(Boolean);
+  const nv=String(val).trim();if(nv===toks[k]){closePop();return}
+  toks.splice(k,1,...(nv?nv.split(/\s+/):[]));
+  const np=cur.paras.slice();np[pi]=head+toks.join(' ');
+  closePop();await saveScript(np.filter(x=>x.trim()),'단어를 고쳤어요');
+}
 
 /* ---------- word popover ---------- */
 function closePop(){$('pop').hidden=true}
@@ -931,6 +1049,7 @@ function showPop(anchor,i){
       <button class="btn sm" data-p="tts">발음</button>
       <button class="btn sm" data-p="def">뜻</button>
       <button class="btn sm" data-p="shadow">따라 읽기</button>
+      <button class="btn sm" data-p="fix">고치기</button>
       <button class="btn sm" data-p="save">★ 저장</button>
     </div><div class="def" id="popDef" hidden style="margin-top:8px"></div>`;
   p.hidden=false;
@@ -944,6 +1063,8 @@ function showPop(anchor,i){
     else if(a==='sent')playSentence(w.s);
     else if(a==='tts')tts(w.tx.replace(/[^\w' -]/g,''));
     else if(a==='def'){const d=$('popDef');d.hidden=false;d.innerHTML='찾는 중…';d.innerHTML=await defineHTML(l,v)}
+    else if(a==='fix'){const d=$('popDef');d.hidden=false;d.className='';d.innerHTML=`<div class="popfix"><input type="text" id="fixIn" value="${esc(w.tx)}" aria-label="고칠 단어" autocapitalize="off" autocomplete="off"><button class="btn sm pri" id="fixOk">저장</button></div><div class="muted" style="margin-top:4px;font-size:12px">여러 단어로 바꾸거나, 비우면 삭제돼요.</div>`;
+      const inp=$('fixIn');inp.focus();inp.select();const ok=()=>fixWord(i,inp.value);$('fixOk').onclick=ok;inp.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();ok()}else if(e.key==='Escape')closePop()}}
     else if(a==='shadow'){closePop();sh.unit='word';sh.custom={text:w.tx.replace(/^[^\w]+|[^\w']+$/g,''),i0:i,i1:i+1,tips:wordTips(w.n)};shReset();studyTab='shadow';setTab('study');renderStudy()}
     else if(a==='save'){await saveWord({text:l,type:'word',meaning:v&&v.meaning||'',example:S[w.s]?.text||''});b.textContent='★ 저장됨'}
   };

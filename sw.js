@@ -4,7 +4,7 @@
    - lib/, icons/, models/: cache first.
    - Other sites (Hugging Face model files, APIs, NPR) are not touched here;
      the speech engine caches its own model files in the browser. */
-const VERSION = 'ls-v2';
+const VERSION = 'ls-v3';
 const SHELL = [
   './', './index.html', './manifest.webmanifest',
   './lib/wordfreq.js', './lib/transformers.min.js',
