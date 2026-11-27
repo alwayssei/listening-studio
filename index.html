@@ -62,6 +62,7 @@ button,select,label.btn,.tw,.flash{touch-action:manipulation}
 .tabs button{background:none;border:0;border-bottom:2px solid transparent;padding:8px 12px;color:var(--dim);font-weight:500;white-space:nowrap}
 .tabs button.on{color:var(--ink);border-color:var(--acc)}
 .drop{border:1px dashed #3a4152;border-radius:12px;padding:12px}
+.srcrow{margin-bottom:6px}.srcrow label.f{margin:10px 0 6px}.srcrow .seg{margin-top:4px}
 .drop.drag{border-color:var(--acc2);background:#4ea3ff14}
 #addStatus,#recStatus{font-size:13px;color:var(--dim);margin-top:10px;white-space:pre-wrap}
 .recbox{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
@@ -227,10 +228,19 @@ details.card summary{cursor:pointer;font-weight:700}
       <button data-t="rec">녹음하기</button>
     </div>
     <div data-pane="url">
-      <label class="f" for="audioUrl">음원 주소 (NPR embed 주소, mp3 주소, iframe 코드)</label>
-      <input type="text" id="audioUrl" value="https://www.npr.org/player/embed/nx-s1-6047695/nx-s1-10014244">
-      <label class="f" for="trUrl">Transcript 주소 (없으면 비워 두세요 → AI가 받아쓰기로 만들어요)</label>
-      <input type="text" id="trUrl" value="https://www.npr.org/2026/11/20/nx-s1-6047695/new-research-gives-insight-to-where-your-brain-plans-out-your-speech">
+      <div class="srcrow">
+        <div class="row" style="justify-content:space-between"><label class="f" for="audioUrl">음원</label>
+          <div class="seg" id="uaSeg" role="group" aria-label="음원 가져오기 방식"><button data-m="url" class="on">웹 주소</button><button data-m="file">내 파일</button></div></div>
+        <div id="uaUrlBox"><input type="text" id="audioUrl" value="https://www.npr.org/player/embed/nx-s1-6047695/nx-s1-10014244" placeholder="NPR embed 주소, mp3 주소, iframe 코드"></div>
+        <div id="uaFileBox" class="row" hidden><label class="btn filebtn">음원 파일 선택<input type="file" id="uaFile" accept="audio/*,video/webm,.mp3,.m4a,.wav,.ogg,.aac,.webm"></label><span class="muted" id="uaName">선택된 파일 없음</span></div>
+      </div>
+      <div class="srcrow">
+        <div class="row" style="justify-content:space-between"><label class="f" for="trUrl">Transcript <span class="muted">(선택)</span></label>
+          <div class="seg" id="utSeg" role="group" aria-label="스크립트 가져오기 방식"><button data-m="url" class="on">웹 주소</button><button data-m="file">내 파일</button></div></div>
+        <div id="utUrlBox"><input type="text" id="trUrl" value="https://www.npr.org/2026/11/20/nx-s1-6047695/new-research-gives-insight-to-where-your-brain-plans-out-your-speech" placeholder="transcript가 있는 기사 주소"></div>
+        <div id="utFileBox" class="row" hidden><label class="btn filebtn">스크립트 .txt 선택<input type="file" id="utFile" accept=".txt,text/plain"></label><span class="muted" id="utName">선택된 파일 없음</span></div>
+        <div class="muted" style="margin-top:6px">없으면 비워 두세요 → 추가한 뒤 AI 받아쓰기로 스크립트를 만들 수 있어요.</div>
+      </div>
       <div class="row" style="margin-top:12px"><button class="btn pri" id="addUrl">라이브러리에 추가</button></div>
     </div>
     <div data-pane="file" hidden>
@@ -662,20 +672,33 @@ async function addItem(o){
   const it=Object.assign({id:uid(),created:Date.now(),title:'',paras:null,aiT:null,analysis:null},o);
   await DB.put('items',it);await loadLib();return it;
 }
+let uaMode='url',utMode='url',uaFile=null,utFile=null;
+function srcSeg(seg,set){$(seg).onclick=e=>{const b=e.target.closest('[data-m]');if(!b)return;set(b.dataset.m);$(seg).querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b))}}
+srcSeg('uaSeg',m=>{uaMode=m;$('uaUrlBox').hidden=m!=='url';$('uaFileBox').hidden=m!=='file'});
+srcSeg('utSeg',m=>{utMode=m;$('utUrlBox').hidden=m!=='url';$('utFileBox').hidden=m!=='file'});
+$('uaFile').onchange=e=>{const f=e.target.files[0];if(f){uaFile=f;$('uaName').textContent=f.name}e.target.value=''};
+$('utFile').onchange=e=>{const f=e.target.files[0];if(f){utFile=f;$('utName').textContent=f.name}e.target.value=''};
 $('addUrl').onclick=async()=>{
-  const a=cleanUrl($('audioUrl').value),t=cleanUrl($('trUrl').value);
-  if(!a)return say('addStatus','음원 주소를 넣어 주세요.','err');
+  const a=uaMode==='url'?cleanUrl($('audioUrl').value):'',t=utMode==='url'?cleanUrl($('trUrl').value):'';
+  if(uaMode==='url'&&!a)return say('addStatus','음원 주소를 넣어 주세요.','err');
+  if(uaMode==='file'&&!uaFile)return say('addStatus','음원 파일을 골라 주세요.','err');
+  if(utMode==='file'&&!utFile)return say('addStatus','스크립트 파일을 골라 주거나 "웹 주소"로 바꿔 주세요.','err');
   LS.set('urls',{a:$('audioUrl').value,t:$('trUrl').value});
   $('addUrl').disabled=true;say('addStatus','불러오는 중…');
   const msgs=[];let src=null,title='',paras=null;
   await Promise.all([
-    resolveAudio(a).then(r=>{src=r.src;title=title||r.title;msgs.push('✓ 음원 확인')}).catch(e=>msgs.push('✗ 음원: '+e.message)),
+    uaMode==='file'?Promise.resolve(msgs.push('✓ 음원 파일: '+uaFile.name)):
+      resolveAudio(a).then(r=>{src=r.src;title=title||r.title;msgs.push('✓ 음원 확인')}).catch(e=>msgs.push('✗ 음원: '+e.message)),
+    utMode==='file'?utFile.text().then(x=>{const p=textToParas(x);if(p.length){paras=p;msgs.push('✓ 스크립트 파일 '+p.length+'문단')}else msgs.push('✗ 스크립트 파일이 비어 있어요 → 추가 후 AI 받아쓰기로 만들 수 있어요')}):
     t?fetchTranscript(t).then(r=>{paras=r.paras;if(r.title)title=r.title;msgs.push('✓ 스크립트 '+r.paras.length+'문단')}).catch(e=>msgs.push('✗ 스크립트: '+e.message+' → 추가 후 AI 받아쓰기로 만들 수 있어요')):Promise.resolve()
   ]);
   $('addUrl').disabled=false;
-  if(!src)return say('addStatus',msgs.join('\n')+'\n→ "내 파일" 탭에서 mp3를 직접 추가할 수도 있어요.','err');
-  await addItem({source:'url',audioUrl:src,title:title||'웹 음원',paras,trSource:paras?'orig':null,lang:'english'});
+  if(uaMode==='url'&&!src)return say('addStatus',msgs.join('\n')+'\n→ 음원을 "내 파일"로 바꿔서 직접 고를 수도 있어요.','err');
+  const base={title:title||(uaFile?uaFile.name.replace(/\.[^.]+$/,''):'웹 음원'),paras,trSource:paras?'orig':null,lang:'english'};
+  await addItem(uaMode==='file'?{...base,source:'file',audioBlob:uaFile,audioName:uaFile.name}:{...base,source:'url',audioUrl:src});
   say('addStatus',msgs.join('\n')+(paras?'':'\n· 스크립트가 없어요 → 목록에서 "AI 받아쓰기"를 눌러 만들 수 있어요.'),msgs.some(m=>m.startsWith('✗'))&&!paras?'':'ok');
+  if(uaMode==='file'){uaFile=null;$('uaName').textContent='선택된 파일 없음'}
+  if(utMode==='file'){utFile=null;$('utName').textContent='선택된 파일 없음'}
 };
 {const u=LS.get('urls',null);if(u){$('audioUrl').value=u.a;$('trUrl').value=u.t}}
 let fAudio=null,fText='';
