@@ -303,6 +303,9 @@ details.card summary{cursor:pointer;font-weight:700}
     <p class="muted">키는 이 브라우저에만 저장되고, AI 해설을 요청할 때만 Anthropic API로 직접 전송돼요.</p>
     <label class="f" for="proxy">CORS 프록시 (비워 두면 기본 프록시를 차례로 시도, {url} 자리에 주소)</label>
     <input type="text" id="proxy" placeholder="https://corsproxy.io/?url={url}">
+    <label class="f" for="asrDev">음성 인식 처리 장치</label>
+    <select id="asrDev"><option value="auto">자동 (GPU 우선, 안 되면 CPU)</option><option value="cpu">CPU만 사용 (느리지만 안정적)</option></select>
+    <p class="muted" id="asrDevNote" style="margin:6px 0 0"></p>
     <div class="row" style="margin-top:12px"><button class="btn" id="saveSettings">설정 저장</button></div>
   </details>
 </section>
@@ -416,9 +419,12 @@ const LS={get(k,d){try{const v=localStorage.getItem('ls_'+k);return v==null?d:JS
 const TFJS='https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1';
 const MODEL='onnx-community/whisper-base_timestamped';
 const PROXIES=['https://corsproxy.io/?url={url}','https://api.allorigins.win/raw?url={url}','https://api.codetabs.com/v1/proxy?quest={url}'];
-const settings=Object.assign({key:'',model:'claude-sonnet-5-5',proxy:'',level:'beg'},LS.get('settings',{}));
+const settings=Object.assign({key:'',model:'claude-sonnet-5-5',proxy:'',level:'beg',asrDev:'auto'},LS.get('settings',{}));
+function showAsrDev(){const sel=$('asrDev');if(!sel)return;sel.value=settings.asrDev==='cpu'?'cpu':'auto';sel.dataset.was=sel.value;
+  $('asrDevNote').textContent=settings.asrDev!=='cpu'&&LS.get('gpuFailed',false)?'이 기기에서 GPU 처리 오류가 있었어요. 자동으로 CPU를 쓰고 있어요. (자동을 다시 저장하면 GPU를 한 번 더 시도해요)':''}
+showAsrDev();
 $('apiKey').value=settings.key;$('apiModel').value=settings.model;$('proxy').value=settings.proxy;
-$('saveSettings').onclick=()=>{settings.key=$('apiKey').value.trim();settings.model=$('apiModel').value.trim()||'claude-sonnet-5-5';settings.proxy=$('proxy').value.trim();LS.set('settings',settings);toast('설정을 저장했어요');if(cur)renderAll()};
+$('saveSettings').onclick=()=>{settings.key=$('apiKey').value.trim();settings.model=$('apiModel').value.trim()||'claude-sonnet-5-5';settings.proxy=$('proxy').value.trim();settings.asrDev=$('asrDev').value;if(settings.asrDev==='auto'&&$('asrDev').dataset.was==='cpu')LS.set('gpuFailed',false);$('asrDev').dataset.was=settings.asrDev;showAsrDev();LS.set('settings',settings);toast('설정을 저장했어요');if(cur)renderAll()};
 function download(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)}
 
 /* ---------- word frequency ---------- */
@@ -497,12 +503,21 @@ async function load(device,cfg){
   if(cfg.models){M.env.allowLocalModels=true;M.env.allowRemoteModels=false;M.env.localModelPath=cfg.models;M.env.useBrowserCache=false}
   else{M.env.allowLocalModels=false}}
  return M.pipeline('automatic-speech-recognition','${MODEL}',{device,dtype:device==='webgpu'?{encoder_model:'fp32',decoder_model_merged:'q4'}:{encoder_model:'q8',decoder_model_merged:'q8'},progress_callback:p=>self.postMessage({type:'progress',p})})}
+let dev=null;
+async function toCpu(d,why){
+ self.postMessage({type:'status',msg:'GPU 처리 실패 → CPU로 다시 처리해요 ('+why+')'});
+ try{asr&&asr.dispose&&await asr.dispose()}catch(e){}
+ asr=null;asr=await load('wasm',d.cfg);dev='wasm';self.postMessage({type:'device',device:'wasm',why});
+}
 self.onmessage=async e=>{try{
  const d=e.data;
- if(!asr){try{asr=await load(d.device,d.cfg)}catch(err){if(d.device!=='webgpu')throw err;self.postMessage({type:'status',msg:'WebGPU 실패, CPU 모드로 다시 시도'});asr=await load('wasm',d.cfg)}}
+ if(asr&&dev==='webgpu'&&d.device==='wasm'){try{asr.dispose&&await asr.dispose()}catch(_){}asr=null}
+ if(!asr){try{asr=await load(d.device,d.cfg);dev=d.device}catch(err){if(d.device!=='webgpu')throw err;await toCpu(d,String(err&&err.message||err).slice(0,80))}}
  self.postMessage({type:'status',msg:'recog'});
  const opt={return_timestamps:'word',chunk_length_s:30,stride_length_s:5,task:'transcribe'};if(d.language)opt.language=d.language;if(d.plain)delete opt.return_timestamps;if(d.single){delete opt.chunk_length_s;delete opt.stride_length_s}
- const out=await asr(d.audio,opt);
+ let out;
+ try{out=await asr(d.audio,opt)}
+ catch(err){if(dev!=='webgpu')throw err;await toCpu(d,String(err&&err.message||err).slice(0,80));self.postMessage({type:'status',msg:'recog'});out=await asr(d.audio,opt)}
  self.postMessage({type:'done',chunks:out.chunks||[],text:out.text||''});
 }catch(err){self.postMessage({type:'error',msg:String(err&&err.message||err)})}};`;
 let worker=null,engineCfg=null,asrQueue=Promise.resolve();
@@ -548,7 +563,7 @@ function splitWindows(pcm){
 }
 async function asrRunNow(pcm,language,onStatus,plain){
   const cfg=await detectEngine();
-  let device='wasm';try{if(navigator.gpu&&await navigator.gpu.requestAdapter())device='webgpu'}catch(e){}
+  let device='wasm';if(settings.asrDev!=='cpu'&&!LS.get('gpuFailed',false)){try{if(navigator.gpu&&await navigator.gpu.requestAdapter())device='webgpu'}catch(e){}}
   if(cfg.local&&device==='webgpu'&&!(await exists(cfg.models+MODEL+'/onnx/decoder_model_merged_q4.onnx')))device='wasm';
   const t0=Date.now(),files={},SR=16000,wins=plain?[[0,pcm.length]]:splitWindows(pcm);let timer=null,k=0;
   try{if(!worker)worker=new Worker(URL.createObjectURL(new Blob([WORKER],{type:'text/javascript'})))}
@@ -560,6 +575,7 @@ async function asrRunNow(pcm,language,onStatus,plain){
         const L=Object.values(files).reduce((a,b)=>a+b[0],0),T=Object.values(files).reduce((a,b)=>a+b[1],0);
         onStatus(L>=T&&T>5e7?'모델 준비 완료 · 인식 엔진 시작 중…':`${cfg.local?'내장 모델 불러오는 중':'모델 내려받는 중'}… ${(L/1048576).toFixed(0)} / ${(T/1048576).toFixed(0)} MB`)}
       else if(d.type==='status'&&d.msg==='recog'){if(!timer){tk();timer=setInterval(tk,1000)}}
+      else if(d.type==='device'){device=d.device;LS.set('gpuFailed',true);showAsrDev();toast('이 기기는 GPU 처리에 실패해서 앞으로 CPU로 처리해요')}
       else if(d.type==='status')onStatus(d.msg);
       else if(d.type==='done')ok(d);
       else if(d.type==='error')no(new Error(d.msg))};
