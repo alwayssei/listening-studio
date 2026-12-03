@@ -74,6 +74,13 @@ button,select,label.btn,.tw,.flash{touch-action:manipulation}
 .item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;padding:12px 0;border-top:1px solid var(--line)}
 .item:first-child{border-top:0}
 .item .nm{font-weight:700;overflow-wrap:anywhere}
+.item .nm button.ren{background:none;border:0;color:var(--dim);font-size:12px;padding:2px 6px;margin-left:4px;border-radius:6px;min-height:0;vertical-align:middle}
+.item .nm button.ren:hover{background:#ffffff14;color:var(--ink)}
+.rename{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.rename input{flex:1 1 180px}
+.ptop .ttl{cursor:pointer;border-radius:6px;padding:2px 4px}
+.ptop .ttl:hover{background:#ffffff10}
+.ptop .ttl input{width:100%;font-size:16px;padding:5px 8px}
 .item .meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
 .item .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:flex-start}
 .item .job{grid-column:1/-1;font-size:13px;color:var(--warn)}
@@ -314,7 +321,7 @@ details.card summary{cursor:pointer;font-weight:700}
 <section id="player" hidden>
   <header class="ptop">
     <button class="btn sm ghost" id="backBtn" aria-label="라이브러리로">← 목록</button>
-    <div class="ttl" id="pTitle"></div>
+    <div class="ttl" id="pTitle" role="button" tabindex="0" title="눌러서 이름 바꾸기" aria-label="제목 (눌러서 이름 바꾸기)"></div>
     <div class="seg" id="levelSeg" role="group" aria-label="수준">
       <button data-l="beg">초급</button><button data-l="mid">중급</button><button data-l="adv">고급</button>
     </div>
@@ -697,6 +704,27 @@ document.querySelectorAll('#addTabs button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#addTabs button').forEach(x=>x.classList.toggle('on',x===b));
   document.querySelectorAll('[data-pane]').forEach(p=>p.hidden=p.dataset.pane!==b.dataset.t);
 });
+/* ---------- rename (library title = file name used for downloads) ---------- */
+function startRename(host,cur0,onSave,onCancel){
+  host.innerHTML=`<div class="rename"><input type="text" value="${esc(cur0)}" aria-label="새 이름" maxlength="120"><button class="btn sm pri" data-r="ok">저장</button><button class="btn sm" data-r="no">취소</button></div>`;
+  const inp=host.querySelector('input');inp.focus();inp.select();
+  let done=false;
+  const ok=async()=>{if(done)return;const v=inp.value.replace(/\s+/g,' ').trim();if(!v){inp.focus();toast('이름을 입력해 주세요');return}done=true;await onSave(v)};
+  const no=()=>{if(done)return;done=true;onCancel()};
+  host.querySelector('[data-r=ok]').onclick=e=>{e.stopPropagation();ok()};
+  host.querySelector('[data-r=no]').onclick=e=>{e.stopPropagation();no()};
+  inp.onclick=e=>e.stopPropagation();
+  inp.onkeydown=e=>{e.stopPropagation();if(e.key==='Enter'){e.preventDefault();ok()}else if(e.key==='Escape')no()};
+}
+async function renameItem(id,title){
+  const it=await DB.get('items',id);if(!it)return;
+  it.title=title;await DB.put('items',it);
+  if(cur&&cur.id===id){cur.title=title;$('pTitle').textContent=title}
+  await loadLib();toast('이름을 바꿨어요');
+}
+$('pTitle').onclick=()=>{if(!cur||$('pTitle').querySelector('input'))return;
+  startRename($('pTitle'),cur.title||'',async v=>{await renameItem(cur.id,v)},()=>{$('pTitle').textContent=cur.title||''})};
+$('pTitle').onkeydown=e=>{if((e.key==='Enter'||e.key===' ')&&!$('pTitle').querySelector('input')){e.preventDefault();$('pTitle').click()}};
 async function loadLib(){items=(await DB.all('items')).sort((a,b)=>b.created-a.created);renderLib()}
 function renderLib(){
   $('libCount').textContent=items.length?items.length+'개':'';
@@ -706,7 +734,7 @@ function renderLib(){
     const tr=it.paras?(it.trSource==='ai'?`<span class="badge b">스크립트: AI 받아쓰기${it.trEdited?' · 수정됨':''}</span>`:it.trSource==='manual'?'<span class="badge g">스크립트: 직접 입력</span>':`<span class="badge g">스크립트: 원문${it.trEdited?' · 수정됨':''}</span>`):'<span class="badge r">스크립트 없음</span>';
     const sync=it.paras?(it.aiT?'<span class="badge g">싱크: 정밀</span>':'<span class="badge">싱크: 추정</span>'):'';
     return`<div class="item" data-id="${esc(it.id)}">
-      <div><div class="nm">${esc(it.title||'제목 없음')}</div>
+      <div><div class="nm">${esc(it.title||'제목 없음')}<button class="ren" data-a="ren" aria-label="이름 바꾸기" title="이름 바꾸기">✎ 이름 바꾸기</button></div>
         <div class="meta"><span class="badge ${SRC[it.source]?.[1]||''}">${SRC[it.source]?.[0]||''}</span>${tr}${sync}${it.duration?`<span class="badge">${fmt(it.duration)}</span>`:''}<span class="badge">${new Date(it.created).toLocaleDateString('ko-KR')}</span></div></div>
       <div class="acts">
         <button class="btn sm pri" data-a="open">열기</button>
@@ -724,9 +752,10 @@ $('libList').onclick=async e=>{
   const id=b.closest('.item').dataset.id,it=items.find(x=>x.id===id);if(!it)return;
   const a=b.dataset.a;
   if(a==='open')openItem(id);
+  else if(a==='ren'){const nm=b.closest('.nm');startRename(nm,it.title||'',async v=>{await renameItem(id,v)},()=>renderLib())}
   else if(a==='asr')transcribeItem(id);
   else if(a==='txt')download(new Blob([it.paras.join('\n\n')+'\n'],{type:'text/plain'}),(it.title||'script').replace(/[\\/:*?"<>|]/g,'_')+'.txt');
-  else if(a==='aud')download(it.audioBlob,it.audioName||'audio.webm');
+  else if(a==='aud'){const ext=((it.audioName||'').match(/\.[a-z0-9]{2,4}$/i)||['.webm'])[0];download(it.audioBlob,(it.title||'audio').replace(/[\\/:*?"<>|]/g,'_')+ext)}
   else if(a==='edit'){await openItem(id);openEditor()}
   else if(a==='del'){if(b.dataset.c){await DB.del('items',id);await loadLib()}else{b.dataset.c=1;b.textContent='한 번 더 누르면 삭제';setTimeout(()=>{if(b.isConnected){delete b.dataset.c;b.textContent='삭제'}},3000)}}
 };
