@@ -301,6 +301,28 @@ details.card summary{cursor:pointer;font-weight:700}
     <div id="libList"><div class="empty">아직 자료가 없어요. 위에서 추가해 주세요.</div></div>
   </div>
 
+  <div class="card" id="backupCard">
+    <h2>백업 · 불러오기</h2>
+    <p class="muted" style="margin:0 0 10px">라이브러리 전체(음원 · 스크립트 · 싱크 · 수정 이력 · AI 해설)와 단어장, 학습 기록을 <b>.zip 파일 하나</b>로 저장해요. 다른 기기나 브라우저에서 불러오면 그대로 이어서 쓸 수 있어요. Claude API 키는 담기지 않아요.</p>
+    <div class="muted" id="bkInfo" style="margin-bottom:10px"></div>
+    <div class="row">
+      <button class="btn pri" id="bkMake">백업 파일 만들기</button>
+      <label class="btn filebtn">백업 파일 불러오기<input type="file" id="bkFile" accept=".zip,application/zip"></label>
+      <button class="btn sm" id="bkAgain" hidden>다시 내려받기</button>
+      <button class="btn sm" id="bkShare" hidden>다른 앱으로 보내기 (드라이브 등)</button>
+    </div>
+    <div id="bkChoice" class="note" hidden style="margin-top:12px">
+      <div id="bkChoiceText" style="white-space:pre-wrap"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn pri" id="bkMerge">합치기</button>
+        <button class="btn" id="bkReplace">전체 바꾸기</button>
+        <button class="btn ghost" id="bkCancel">취소</button>
+      </div>
+      <p class="muted" style="margin:8px 0 0;font-size:12.5px"><b>합치기</b>: 지금 라이브러리는 그대로 두고 백업의 자료를 더해요. 같은 자료가 양쪽에 있으면 더 최근에 바뀐 쪽을 남겨요.<br><b>전체 바꾸기</b>: 지금 라이브러리와 단어장을 지우고 백업 내용으로 바꿔요.</p>
+    </div>
+    <div id="bkStatus" class="muted" style="margin-top:10px;white-space:pre-wrap"></div>
+  </div>
+
   <details class="card" id="settings">
     <summary>설정</summary>
     <label class="f" for="apiKey">AI 해설 — Claude API 키 (선택. 넣으면 단어 뜻·구문·문법·발음을 한국어로 자세히 설명해요)</label>
@@ -454,7 +476,7 @@ const DB={db:null,mem:{items:new Map(),vocab:new Map()},
   tx(s,m,f){return new Promise((ok,no)=>{if(!this.db)return ok(f(null));const t=this.db.transaction(s,m),st=t.objectStore(s);const req=f(st);t.oncomplete=()=>ok(req&&req.result);t.onerror=()=>no(t.error)})},
   all(s){return this.db?this.tx(s,'readonly',st=>st.getAll()):Promise.resolve([...this.mem[s].values()])},
   get(s,id){return this.db?this.tx(s,'readonly',st=>st.get(id)):Promise.resolve(this.mem[s].get(id))},
-  put(s,o){return this.db?this.tx(s,'readwrite',st=>st.put(o)):Promise.resolve(this.mem[s].set(o.id,o))},
+  put(s,o,keepTime){if(s==='items'&&!keepTime)o.updated=Date.now();return this.db?this.tx(s,'readwrite',st=>st.put(o)):Promise.resolve(this.mem[s].set(o.id,o))},
   del(s,id){return this.db?this.tx(s,'readwrite',st=>st.delete(id)):Promise.resolve(this.mem[s].delete(id))}};
 
 /* ============================================================
@@ -725,7 +747,7 @@ async function renameItem(id,title){
 $('pTitle').onclick=()=>{if(!cur||$('pTitle').querySelector('input'))return;
   startRename($('pTitle'),cur.title||'',async v=>{await renameItem(cur.id,v)},()=>{$('pTitle').textContent=cur.title||''})};
 $('pTitle').onkeydown=e=>{if((e.key==='Enter'||e.key===' ')&&!$('pTitle').querySelector('input')){e.preventDefault();$('pTitle').click()}};
-async function loadLib(){items=(await DB.all('items')).sort((a,b)=>b.created-a.created);renderLib()}
+async function loadLib(){items=(await DB.all('items')).sort((a,b)=>b.created-a.created);renderLib();if(typeof backupSummary==='function')backupSummary()}
 function renderLib(){
   $('libCount').textContent=items.length?items.length+'개':'';
   const SRC={url:['웹','b'],file:['파일',''],rec:['녹음','y']};
@@ -1848,6 +1870,123 @@ function resultHTML(r){
     <p class="muted" style="margin:10px 0 0;font-size:12px">음성 인식 결과로 매긴 참고 점수예요. 인식 엔진이 알아듣기 쉬울수록 점수가 높아요.</p>
   </div>`;
 }
+/* ---------- backup / restore (one .zip: library.json + audio files) ---------- */
+const CRC_T=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+function crc32(u8,c){for(let i=0;i<u8.length;i++)c=CRC_T[(c^u8[i])&255]^(c>>>8);return c}
+async function blobCrc(blob){let c=0xFFFFFFFF;const CH=4<<20;for(let o=0;o<blob.size;o+=CH)c=crc32(new Uint8Array(await blob.slice(o,o+CH).arrayBuffer()),c);return(c^0xFFFFFFFF)>>>0}
+function dosTime(d){return{t:(d.getHours()<<11)|(d.getMinutes()<<5)|(d.getSeconds()>>1),d:((d.getFullYear()-1980)<<9)|((d.getMonth()+1)<<5)|d.getDate()}}
+async function makeZip(files,onProg){
+  const enc=new TextEncoder(),parts=[],central=[],dt=dosTime(new Date());let off=0;
+  for(let k=0;k<files.length;k++){
+    const f=files[k];onProg&&onProg(k,files.length);
+    const nm=enc.encode(f.name),crc=await blobCrc(f.blob),sz=f.blob.size;
+    const h=new DataView(new ArrayBuffer(30));
+    h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x0800,true);h.setUint16(8,0,true);h.setUint16(10,dt.t,true);h.setUint16(12,dt.d,true);
+    h.setUint32(14,crc,true);h.setUint32(18,sz,true);h.setUint32(22,sz,true);h.setUint16(26,nm.length,true);h.setUint16(28,0,true);
+    parts.push(h.buffer,nm,f.blob);
+    const c=new DataView(new ArrayBuffer(46));
+    c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x0800,true);c.setUint16(10,0,true);c.setUint16(12,dt.t,true);c.setUint16(14,dt.d,true);
+    c.setUint32(16,crc,true);c.setUint32(20,sz,true);c.setUint32(24,sz,true);c.setUint16(28,nm.length,true);c.setUint32(42,off,true);
+    central.push(c.buffer,nm);off+=30+nm.length+sz;
+  }
+  if(off>0xFFFFFFF0)throw new Error('백업이 4GB를 넘어요. 일부 자료를 지운 뒤 다시 시도해 주세요.');
+  const cdSize=central.reduce((a,b)=>a+b.byteLength,0),e=new DataView(new ArrayBuffer(22));
+  e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,cdSize,true);e.setUint32(16,off,true);
+  return new Blob([...parts,...central,e.buffer],{type:'application/zip'});
+}
+async function readZip(file){
+  const tl=Math.min(file.size,65557),tail=new DataView(await file.slice(file.size-tl).arrayBuffer());
+  let e=-1;for(let i=tl-22;i>=0;i--)if(tail.getUint32(i,true)===0x06054b50){e=i;break}
+  if(e<0)throw new Error('ZIP 백업 파일이 아니에요.');
+  const n=tail.getUint16(e+10,true),cdSize=tail.getUint32(e+12,true),cdOff=tail.getUint32(e+16,true);
+  const cd=new DataView(await file.slice(cdOff,cdOff+cdSize).arrayBuffer()),dec=new TextDecoder(),ents={};let p=0;
+  for(let k=0;k<n;k++){
+    if(cd.getUint32(p,true)!==0x02014b50)throw new Error('백업 파일이 손상됐어요.');
+    const method=cd.getUint16(p+10,true),size=cd.getUint32(p+20,true),nl=cd.getUint16(p+28,true),xl=cd.getUint16(p+30,true),cl=cd.getUint16(p+32,true),lo=cd.getUint32(p+42,true);
+    ents[dec.decode(new Uint8Array(cd.buffer,cd.byteOffset+p+46,nl))]={method,size,lo};p+=46+nl+xl+cl;
+  }
+  return{has:name=>!!ents[name],get:async name=>{
+    const f=ents[name];if(!f)return null;
+    if(f.method!==0)throw new Error('다시 압축된 ZIP은 읽을 수 없어요. 이 앱에서 만든 백업 파일을 그대로 불러와 주세요.');
+    const lh=new DataView(await file.slice(f.lo,f.lo+30).arrayBuffer()),start=f.lo+30+lh.getUint16(26,true)+lh.getUint16(28,true);
+    return file.slice(start,start+f.size);
+  }};
+}
+const mb=n=>(n/1048576).toFixed(n<10485760?1:0)+' MB';
+const extOf=it=>((it.audioName||'').match(/\.[a-z0-9]{2,4}$/i)||[/mp4|m4a|aac/.test(it.audioBlob?.type||'')?'.m4a':/mpeg|mp3/.test(it.audioBlob?.type||'')?'.mp3':/ogg/.test(it.audioBlob?.type||'')?'.ogg':/wav/.test(it.audioBlob?.type||'')?'.wav':'.webm'])[0];
+let lastBackup=null,pendingRestore=null;
+async function backupSummary(){
+  const its=await DB.all('items'),voc=await DB.all('vocab');
+  const bytes=its.reduce((a,x)=>a+(x.audioBlob?x.audioBlob.size:0),0);
+  $('bkInfo').textContent=its.length?`지금 라이브러리: 자료 ${its.length}개 · 단어장 ${voc.length}개 · 음원 약 ${mb(bytes)}`:'라이브러리가 비어 있어요.';
+}
+$('bkMake').onclick=async()=>{
+  const btn=$('bkMake');btn.disabled=true;$('bkShare').hidden=true;$('bkAgain').hidden=true;
+  try{
+    const its=await DB.all('items'),voc=await DB.all('vocab');
+    if(!its.length&&!voc.length)throw new Error('백업할 자료가 없어요.');
+    const files=[],items=[];
+    for(const it of its){const o={...it};delete o.audioBlob;
+      if(it.audioBlob){o.audioFile='audio/'+it.id+extOf(it);o.audioType=it.audioBlob.type||'';files.push({name:o.audioFile,blob:it.audioBlob})}
+      items.push(o)}
+    const manifest={app:'listening-studio',format:1,exported:new Date().toISOString(),items,vocab:voc,progress:{known:[...new Set([...known,...LS.get('known',[])])],shadowBest:Object.assign({},LS.get('shadowBest',{}),shBest)}};
+    files.unshift({name:'library.json',blob:new Blob([JSON.stringify(manifest)],{type:'application/json'})});
+    const zip=await makeZip(files,(k,n)=>say('bkStatus',`백업 파일 만드는 중… ${k+1} / ${n}`));
+    const d=new Date(),name=`리스닝스튜디오-백업-${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}.zip`;
+    lastBackup={blob:zip,name};download(zip,name);
+    say('bkStatus',`✓ 백업 파일을 만들었어요: ${name} (${mb(zip.size)}) · 자료 ${items.length}개, 단어장 ${voc.length}개\n다운로드 폴더(폰은 파일 앱의 다운로드)에 저장돼요.`,'ok');
+    $('bkAgain').hidden=false;
+    try{const f=new File([zip],name,{type:'application/zip'});if(navigator.canShare&&navigator.canShare({files:[f]}))$('bkShare').hidden=false}catch(e){}
+    LS.set('lastBackupAt',Date.now());
+  }catch(e){say('bkStatus','✗ '+(e.message||e),'err')}
+  btn.disabled=false;
+};
+$('bkAgain').onclick=()=>{if(lastBackup)download(lastBackup.blob,lastBackup.name)};
+$('bkShare').onclick=async()=>{if(!lastBackup)return;try{await navigator.share({files:[new File([lastBackup.blob],lastBackup.name,{type:'application/zip'})],title:lastBackup.name})}catch(e){if(e.name!=='AbortError')toast('보내기 실패: '+e.message)}};
+$('bkFile').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  $('bkChoice').hidden=true;pendingRestore=null;say('bkStatus','백업 파일 확인 중…');
+  try{
+    const z=await readZip(f),jb=await z.get('library.json');
+    if(!jb)throw new Error('Listening Studio 백업 파일이 아니에요 (library.json 없음).');
+    const m=JSON.parse(await jb.text());
+    if(m.app!=='listening-studio'||!Array.isArray(m.items))throw new Error('Listening Studio 백업 파일이 아니에요.');
+    const miss=m.items.filter(x=>x.audioFile&&!z.has(x.audioFile)).length;
+    const cur0=await DB.all('items'),ids=new Set(cur0.map(x=>x.id)),same=m.items.filter(x=>ids.has(x.id)).length;
+    pendingRestore={z,m};
+    $('bkChoiceText').textContent=`${f.name} (${mb(f.size)}) · ${new Date(m.exported).toLocaleString('ko-KR')}에 만든 백업\n자료 ${m.items.length}개 · 단어장 ${(m.vocab||[]).length}개${same?` · 지금 라이브러리와 같은 자료 ${same}개`:''}${miss?`\n⚠ 음원 ${miss}개가 파일에 없어요 (그 자료는 스크립트만 불러와요)`:''}`;
+    $('bkChoice').hidden=false;say('bkStatus','');
+  }catch(err){say('bkStatus','✗ '+(err.message||err),'err')}
+};
+$('bkCancel').onclick=()=>{pendingRestore=null;$('bkChoice').hidden=true};
+async function applyRestore(mode){
+  if(!pendingRestore)return;const{z,m}=pendingRestore;
+  if(mode==='replace'&&!$('bkReplace').dataset.c){$('bkReplace').dataset.c=1;$('bkReplace').textContent='한 번 더 누르면 지금 라이브러리를 지우고 바꿔요';return}
+  $('bkChoice').hidden=true;
+  try{
+    if(mode==='replace'){for(const x of await DB.all('items'))await DB.del('items',x.id);for(const v of await DB.all('vocab'))await DB.del('vocab',v.id)}
+    const have=new Map((await DB.all('items')).map(x=>[x.id,x]));let added=0,updated=0,kept=0,k=0;
+    for(const o of m.items){
+      k++;say('bkStatus',`불러오는 중… ${k} / ${m.items.length}`);
+      const ex=have.get(o.id);
+      if(ex&&(ex.updated||ex.created||0)>=(o.updated||o.created||0)){kept++;continue}
+      const it={...o};delete it.audioFile;delete it.audioType;
+      if(o.audioFile){const b=await z.get(o.audioFile);if(b)it.audioBlob=new Blob([b],{type:o.audioType||''})}
+      await DB.put('items',it,true);ex?updated++:added++;
+    }
+    const vh=new Map((await DB.all('vocab')).map(v=>[v.id,v]));let vn=0;
+    for(const v of m.vocab||[]){const ex=vh.get(v.id);if(!ex||(v.added||0)>(ex.added||0)){await DB.put('vocab',v);vn++}}
+    const pr=m.progress||{};(pr.known||[]).forEach(x=>known.add(x));LS.set('known',[...known]);
+    const sb=LS.get('shadowBest',{});for(const[key,val]of Object.entries(pr.shadowBest||{}))if(!(sb[key]>=val))sb[key]=val;LS.set('shadowBest',sb);Object.assign(shBest,sb);
+    await loadLib();backupSummary();
+    say('bkStatus',`✓ 불러오기 완료 — 새 자료 ${added}개${updated?`, 더 최신으로 바꾼 자료 ${updated}개`:''}${kept?`, 지금 것이 같거나 더 최신이라 그대로 둔 자료 ${kept}개`:''} · 단어장 ${vn}개`,'ok');
+  }catch(e){
+    say('bkStatus','✗ 불러오기 실패: '+(/quota/i.test(e.name+e.message)?'기기 저장 공간이 부족해요. 공간을 비운 뒤 다시 시도해 주세요.':(e.message||e)),'err');await loadLib();
+  }
+  $('bkReplace').textContent='전체 바꾸기';delete $('bkReplace').dataset.c;pendingRestore=null;
+}
+$('bkMerge').onclick=()=>applyRestore('merge');
+$('bkReplace').onclick=()=>applyRestore('replace');
 async function renderBook(body){
   const list=(await DB.all('vocab')).sort((a,b)=>b.added-a.added);
   const TY={word:['단어','b'],phrase:['구문','y'],pron:['발음','r']};
